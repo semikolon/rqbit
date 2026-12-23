@@ -15,6 +15,42 @@ use crate::storage::{StorageFactory, TorrentStorage};
 
 use super::opened_file::OpenedFile;
 
+#[cfg(windows)]
+fn set_sparse(f: &std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    const FSCTL_SET_SPARSE: u32 = 0x000900C4;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            h: *mut std::ffi::c_void,
+            code: u32,
+            input: *const std::ffi::c_void,
+            input_len: u32,
+            output: *mut std::ffi::c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let mut returned = 0u32;
+    // SAFETY: the handle outlives the call and no buffers are passed.
+    let ok = unsafe {
+        DeviceIoControl(
+            f.as_raw_handle() as _,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        warn!("could not mark file sparse: {}", std::io::Error::last_os_error());
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct FilesystemStorageFactory {}
 
@@ -73,7 +109,12 @@ impl TorrentStorage for FilesystemStorage {
             use std::os::windows::fs::FileExt;
             let g = of.file.read();
             let f = g.as_ref().context("file is None")?;
-            f.seek_read(buf, offset)?;
+            let mut done = 0;
+            while done < buf.len() {
+                let n = f.seek_read(&mut buf[done..], offset + done as u64)?;
+                anyhow::ensure!(n > 0, "unexpected end of file");
+                done += n;
+            }
             Ok(())
         }
         #[cfg(not(any(target_family = "unix", target_family = "windows")))]
@@ -101,11 +142,13 @@ impl TorrentStorage for FilesystemStorage {
         #[cfg(target_family = "windows")]
         {
             use std::os::windows::fs::FileExt;
-            let mut remaining = buf.len();
             let g = of.file.read();
             let f = g.as_ref().context("file is None")?;
-            while remaining > 0 {
-                remaining -= f.seek_write(buf, offset)?;
+            let mut done = 0;
+            while done < buf.len() {
+                let n = f.seek_write(&buf[done..], offset + done as u64)?;
+                anyhow::ensure!(n > 0, "could not write to file");
+                done += n;
             }
             Ok(())
         }
@@ -124,12 +167,13 @@ impl TorrentStorage for FilesystemStorage {
     }
 
     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
-        Ok(self.opened_files[file_id]
-            .file
-            .write()
-            .as_ref()
-            .context("file is None")?
-            .set_len(len)?)
+        let g = self.opened_files[file_id].file.write();
+        let f = g.as_ref().context("file is None")?;
+        // Without this NTFS allocates the whole file at set_len, so an unfinished
+        // download cannot be told from a complete one.
+        #[cfg(windows)]
+        set_sparse(f);
+        Ok(f.set_len(len)?)
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
