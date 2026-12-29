@@ -47,7 +47,10 @@ fn set_sparse(f: &std::fs::File) {
         )
     };
     if ok == 0 {
-        warn!("could not mark file sparse: {}", std::io::Error::last_os_error());
+        warn!(
+            "could not mark file sparse: {}",
+            std::io::Error::last_os_error()
+        );
     }
 }
 

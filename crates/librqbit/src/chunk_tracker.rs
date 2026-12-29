@@ -261,6 +261,22 @@ impl ChunkTracker {
         }
     }
 
+    /// How many of a piece's chunks have been received, and how many it has.
+    pub fn chunks_received(&self, piece: ValidPieceIndex) -> (usize, usize) {
+        self.chunk_status
+            .get(self.lengths.chunk_range(piece))
+            .map(|r| (r.count_ones(), r.len()))
+            .unwrap_or_default()
+    }
+
+    /// Has this chunk been received, whether or not its piece is complete?
+    pub fn is_chunk_received(&self, chunk: &ChunkInfo) -> bool {
+        self.chunk_status
+            .get(self.lengths.chunk_range(chunk.piece_index))
+            .and_then(|r| r.get(chunk.chunk_index as usize).map(|b| *b))
+            .unwrap_or(false)
+    }
+
     pub fn is_chunk_ready_to_upload(&self, chunk: &ChunkInfo) -> bool {
         self.have
             .as_slice()

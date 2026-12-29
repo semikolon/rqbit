@@ -36,6 +36,14 @@ impl PeerCountersAtomic {
             .fetch_add(piece_len, Ordering::Relaxed);
     }
 
+    /// A piece several peers fetched together: its bytes count, its time does not. It took
+    /// less than this peer alone would need, and the average decides when a peer may take
+    /// over or help with another's piece.
+    pub(crate) fn on_shared_piece_completed(&self, piece_len: u64) {
+        self.downloaded_and_checked_bytes
+            .fetch_add(piece_len, Ordering::Relaxed);
+    }
+
     pub(crate) fn average_piece_download_time(&self) -> Option<Duration> {
         let downloaded_pieces = self.downloaded_and_checked_pieces.load(Ordering::Acquire);
         let total_download_time = self.total_piece_download_ms.load(Ordering::Acquire);
