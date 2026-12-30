@@ -127,6 +127,7 @@ pub struct Session {
 
     // Limits and throttling
     pub(crate) concurrent_initialize_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) fastresume_same_boot: bool,
     pub ratelimits: Limits,
 
     pub blocklist: blocklist::Blocklist,
@@ -392,6 +393,12 @@ pub struct SessionOptions {
     /// Enable fastresume, to restore state quickly after restart.
     pub fastresume: bool,
 
+    /// The computer has been up since the previous run wrote its files. What a program wrote
+    /// outlives the program, also a killed one; only a computer that went down can have lost
+    /// some of it. So on fastresume one piece per file is read instead of about every 50th
+    /// too, which takes long on a slow disk with many torrents. False when not known.
+    pub fastresume_same_boot: bool,
+
     /// Turn on to dump session contents into a file periodically, so that on next start
     /// all remembered torrents will continue where they left off.
     pub persistence: Option<SessionPersistenceConfig>,
@@ -652,6 +659,7 @@ impl Session {
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: SessionStats::new(),
+                fastresume_same_boot: opts.fastresume_same_boot,
                 concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(
                     opts.concurrent_init_limit.unwrap_or(3),
                 )),

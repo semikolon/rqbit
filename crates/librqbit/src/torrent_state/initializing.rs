@@ -20,7 +20,7 @@ use crate::{
     bitv_factory::BitVFactory,
     chunk_tracker::ChunkTracker,
     file_ops::FileOps,
-    type_aliases::{FileStorage, BF},
+    type_aliases::{FileStorage, BF, BS},
     FileInfos,
 };
 
@@ -51,6 +51,43 @@ fn compute_selected_pieces(
         }
     }
     bf
+}
+
+/// Which of the pieces we claim to have are read again before the claim is trusted: one of each
+/// file, and unless the computer has been up all the time (`same_boot`) also some of the others.
+fn pieces_to_validate(
+    have: &BS,
+    files: impl Iterator<Item = std::ops::Range<usize>>,
+    same_boot: bool,
+) -> BF {
+    use rand::seq::SliceRandom;
+
+    let mut to_validate =
+        BF::from_boxed_slice(vec![0u8; have.len().div_ceil(8)].into_boxed_slice());
+    let mut queue = have.to_owned();
+
+    // Validate at least one piece from each file, if we claim we have it.
+    for range in files {
+        let first = range.start;
+        if let Some(piece_id) = have.get(range).and_then(|s| s.first_one()) {
+            to_validate.set(piece_id + first, true);
+            queue.set(piece_id + first, false);
+        }
+    }
+    if same_boot {
+        return to_validate;
+    }
+
+    // For all the remaining pieces we claim we have, validate them with decreasing probability.
+    let mut queue = queue.iter_ones().collect_vec();
+    queue.shuffle(&mut rand::rng());
+    for (tmp_id, piece_id) in queue.into_iter().enumerate() {
+        let denom: u32 = (tmp_id + 1).min(50).try_into().unwrap();
+        if rand::rng().random_ratio(1, denom) {
+            to_validate.set(piece_id, true);
+        }
+    }
+    to_validate
 }
 
 impl TorrentStateInitializing {
@@ -93,6 +130,12 @@ impl TorrentStateInitializing {
             return None;
         }
 
+        let same_boot = self
+            .shared
+            .session
+            .upgrade()
+            .is_some_and(|s| s.fastresume_same_boot);
+
         let is_broken = self.shared.spawner.spawn_block_in_place(|| {
             let fo = crate::file_ops::FileOps::new(
                 &self.metadata.info,
@@ -101,39 +144,14 @@ impl TorrentStateInitializing {
                 &self.metadata.lengths,
             );
 
-            use rand::seq::SliceRandom;
-
-            let mut to_validate = BF::from_boxed_slice(
-                vec![0u8; self.metadata.lengths.piece_bitfield_bytes()].into_boxed_slice(),
+            let to_validate = pieces_to_validate(
+                hp.as_slice(),
+                self.metadata
+                    .file_infos
+                    .iter()
+                    .map(|f| f.piece_range_usize()),
+                same_boot,
             );
-            let mut queue = hp.as_slice().to_owned();
-
-            // Validate at least one piece from each file, if we claim we have it.
-            for fi in self.metadata.file_infos.iter() {
-                let prange = fi.piece_range_usize();
-                let offset = prange.start;
-                for piece_id in hp
-                    .as_slice()
-                    .get(fi.piece_range_usize())
-                    .into_iter()
-                    .flat_map(|s| s.iter_ones())
-                    .map(|pid| pid + offset)
-                    .take(1)
-                {
-                    to_validate.set(piece_id, true);
-                    queue.set(piece_id, false);
-                }
-            }
-
-            // For all the remaining pieces we claim we have, validate them with decreasing probability.
-            let mut queue = queue.iter_ones().collect_vec();
-            queue.shuffle(&mut rand::rng());
-            for (tmp_id, piece_id) in queue.into_iter().enumerate() {
-                let denom: u32 = (tmp_id + 1).min(50).try_into().unwrap();
-                if rand::rng().random_ratio(1, denom) {
-                    to_validate.set(piece_id, true);
-                }
-            }
 
             let to_validate_count = to_validate.count_ones();
             for (id, piece_id) in to_validate
@@ -277,5 +295,31 @@ impl TorrentStateInitializing {
             streams: Arc::new(Default::default()),
         };
         Ok(paused)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_piece_per_file_after_a_restart_and_more_after_the_computer_went_down() {
+        // Three files of 400 pieces: the first whole, of the second only piece 500, of the third none.
+        let mut have = BF::from_boxed_slice(vec![0u8; 150].into_boxed_slice());
+        have.get_mut(0..400).unwrap().fill(true);
+        have.set(500, true);
+        let files = || [0..400, 400..800, 800..1200].into_iter();
+
+        let light = pieces_to_validate(have.as_bitslice(), files(), true);
+        assert_eq!(light.iter_ones().collect_vec(), vec![0, 500]);
+
+        let full = pieces_to_validate(have.as_bitslice(), files(), false);
+        assert!(full[0] && full[500]);
+        // The first of the shuffled rest is always read, so there is at least one more.
+        assert!(full.count_ones() > 2 && full.count_ones() < 60);
+        assert!(
+            full.iter_ones().all(|p| have[p]),
+            "only what we claim to have"
+        );
     }
 }
