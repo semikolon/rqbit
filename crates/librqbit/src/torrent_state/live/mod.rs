@@ -127,6 +127,15 @@ const HELP_GRACE: Duration = Duration::from_secs(1);
 /// urgent, and helping with each of them fetches the file twice over.
 const HELP_IF_SLOWER: f64 = 2.;
 
+/// Until this many pieces have arrived, the first two pieces a stream waits for (the start
+/// and the end of its file) are shared by several peers from the outset. Nobody's speed is
+/// known yet, and a reader can use nothing of a piece before all of it is here.
+const OPENING_PIECES: u64 = 2;
+
+/// A chunk that another peer has been asked for is asked for again only by a peer with
+/// fewer than this many requests outstanding: it has nothing better left to do.
+const REPEAT_BELOW: usize = 8;
+
 #[derive(Debug)]
 struct InflightPiece {
     peer: PeerHandle,
@@ -134,6 +143,8 @@ struct InflightPiece {
     helpers: Vec<PeerHandle>,
     // Whether it ever had a helper: then no single peer answers for its speed or its hash.
     shared: bool,
+    // Chunks somebody was asked for, by their index in the piece.
+    asked: HashSet<u32>,
     started: Instant,
 }
 
@@ -143,6 +154,7 @@ impl InflightPiece {
             peer,
             helpers: Vec::new(),
             shared: false,
+            asked: HashSet::new(),
             started: Instant::now(),
         }
     }
@@ -168,14 +180,28 @@ impl InflightPiece {
         if elapsed < HELP_GRACE || !is_late(elapsed, received, peer_avg_time?) {
             return None;
         }
+        Some(self.add_helper(peer))
+    }
+
+    /// Add `peer` as a helper if there is room, however fast the piece arrives.
+    fn share(&mut self, peer: PeerHandle) -> Option<usize> {
+        if self.is_downloaded_by(peer) || self.helpers.len() >= MAX_HELPERS {
+            return None;
+        }
+        Some(self.add_helper(peer))
+    }
+
+    fn add_helper(&mut self, peer: PeerHandle) -> usize {
         self.helpers.push(peer);
         self.shared = true;
-        Some(self.helpers.len())
+        self.helpers.len()
     }
 
     /// `peer` is gone. Returns true if nobody is left on the piece.
     fn on_peer_gone(&mut self, peer: PeerHandle) -> bool {
         self.helpers.retain(|h| *h != peer);
+        // Nobody knows which of the chunks were asked of that peer.
+        self.asked.clear();
         if self.peer != peer {
             return false;
         }
@@ -209,6 +235,7 @@ struct NextPiece {
 enum ChunkNeed {
     Request,
     Received,
+    AskedOfAnother,
     PieceGone,
 }
 
@@ -1362,6 +1389,12 @@ impl PeerHandler {
                         .as_ref()
                         .context("chunk tracker empty, torrent was paused")?;
                     let mut urgent: Vec<ValidPieceIndex> = Vec::with_capacity(URGENT_PIECES);
+                    let opening = self
+                        .state
+                        .stats
+                        .downloaded_and_checked_pieces
+                        .load(Ordering::Relaxed)
+                        < OPENING_PIECES;
                     for id in self.state.streams.iter_next_pieces(&self.state.lengths) {
                         if chunk_tracker.is_piece_have(id) {
                             continue;
@@ -1381,9 +1414,12 @@ impl PeerHandler {
                             }
                             Some(info) if is_urgent && !g.suspect_pieces.contains(&id) => {
                                 let received = chunk_tracker.chunks_received(id);
-                                if let Some(helper) =
+                                let helper = if opening && urgent.len() <= 2 {
+                                    info.share(self.addr)
+                                } else {
                                     info.try_help(self.addr, my_avg_time, received)
-                                {
+                                };
+                                if let Some(helper) = helper {
                                     debug!(piece = id.get(), helper, "helping with urgent piece");
                                     return Ok(Some(NextPiece { piece: id, helper }));
                                 }
@@ -1437,6 +1473,7 @@ impl PeerHandler {
                     let old = piece_req.peer;
                     piece_req.peer = self.addr;
                     piece_req.started = Instant::now();
+                    piece_req.asked.clear();
                     (*idx, old)
                 } else {
                     debug!(?idx, ?piece_req, "attempted to steal but peer was writing");
@@ -1454,18 +1491,39 @@ impl PeerHandler {
     }
 
     /// Whether a chunk of a piece this peer was given is still to be requested from it.
-    fn chunk_need(&self, chunk: &ChunkInfo) -> anyhow::Result<ChunkNeed> {
-        let g = self.state.lock_read("chunk_need");
-        Ok(match g.inflight_pieces.get(&chunk.piece_index) {
+    /// `Request` also notes that it has been.
+    fn chunk_need(&self, chunk: &ChunkInfo, repeat: bool) -> anyhow::Result<ChunkNeed> {
+        let mut g = self.state.lock_write("chunk_need");
+        let received = g.get_chunks()?.is_chunk_received(chunk);
+        Ok(match g.inflight_pieces.get_mut(&chunk.piece_index) {
             Some(info) if info.is_downloaded_by(self.addr) => {
-                if g.get_chunks()?.is_chunk_received(chunk) {
+                if received {
                     ChunkNeed::Received
-                } else {
+                } else if info.asked.insert(chunk.chunk_index) || repeat || !info.shared {
                     ChunkNeed::Request
+                } else {
+                    ChunkNeed::AskedOfAnother
                 }
             }
             _ => ChunkNeed::PieceGone,
         })
+    }
+
+    /// `chunk_need`, once this peer has something to do about it: a chunk that another peer
+    /// was asked for is left to that peer for as long as this one has requests of its own out.
+    async fn wait_for_chunk_need(&self, chunk: &ChunkInfo) -> anyhow::Result<ChunkNeed> {
+        loop {
+            let outstanding = self
+                .state
+                .peers
+                .with_live(self.addr, |live| live.inflight_requests.len());
+            // None: the peer is gone, which the caller finds out next.
+            let repeat = outstanding.is_none_or(|n| n < REPEAT_BELOW);
+            match self.chunk_need(chunk, repeat)? {
+                ChunkNeed::AskedOfAnother => tokio::time::sleep(Duration::from_millis(20)).await,
+                need => return Ok(need),
+            }
+        }
     }
 
     fn on_download_request(&self, request: Request) -> anyhow::Result<()> {
@@ -1673,9 +1731,9 @@ impl PeerHandler {
                 .skip(start)
                 .chain(self.state.lengths.iter_chunk_infos(piece).take(start));
             for chunk in chunks {
-                match self.chunk_need(&chunk)? {
+                match self.wait_for_chunk_need(&chunk).await? {
                     ChunkNeed::Request => {}
-                    ChunkNeed::Received => continue,
+                    ChunkNeed::Received | ChunkNeed::AskedOfAnother => continue,
                     // Finished by others, or stolen.
                     ChunkNeed::PieceGone => break,
                 }

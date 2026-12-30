@@ -128,20 +128,26 @@ enum SlowPeer {
     Leaves,
 }
 
-/// One slow seeder among fast ones: how long until a reader has the first 16 MiB?
-async fn opening_with_a_slow_peer(slow: SlowPeer) -> anyhow::Result<Duration> {
+const MIB: usize = 1024 * 1024;
+
+/// Seeders of the given speeds, the first of which may misbehave: how long until a reader has
+/// the first `opening` bytes, and how many times over was the file fetched?
+async fn opening_from(
+    speeds: &[u32],
+    slow: SlowPeer,
+    piece: usize,
+    opening_len: usize,
+    file: usize,
+) -> anyhow::Result<(Duration, f64)> {
     use crate::limits::LimitsConfig;
     use std::num::NonZeroU32;
 
-    const PIECE: u32 = 2 * 1024 * 1024;
-    const OPENING: usize = 16 * 1024 * 1024;
-    let files =
-        create_default_random_dir_with_torrents(1, 96 * 1024 * 1024, Some("test_slow_peer"));
+    let files = create_default_random_dir_with_torrents(1, file, Some("test_slow_peer"));
     let torrent = create_torrent(
         files.path(),
         CreateTorrentOptions {
             name: None,
-            piece_length: Some(PIECE),
+            piece_length: Some(piece as u32),
         },
     )
     .await?;
@@ -152,8 +158,8 @@ async fn opening_with_a_slow_peer(slow: SlowPeer) -> anyhow::Result<Duration> {
     let mut seeders = Vec::new();
     let slow_dir = TempDir::with_prefix("test_slow_peer_own_copy")?;
     std::fs::copy(files.path().join("0.data"), slow_dir.path().join("0.data"))?;
-    for bps in [100_000u32, 3_000_000, 3_000_000, 3_000_000] {
-        let dir = if bps == 100_000 {
+    for (i, bps) in speeds.iter().copied().enumerate() {
+        let dir = if i == 0 {
             slow_dir.path()
         } else {
             files.path()
@@ -188,7 +194,7 @@ async fn opening_with_a_slow_peer(slow: SlowPeer) -> anyhow::Result<Duration> {
             .unwrap()
             .wait_until_completed()
             .await?;
-        if bps == 100_000 && slow == SlowPeer::SendsGarbage {
+        if i == 0 && slow == SlowPeer::SendsGarbage {
             use std::io::Write;
             std::fs::OpenOptions::new()
                 .write(true)
@@ -230,7 +236,7 @@ async fn opening_with_a_slow_peer(slow: SlowPeer) -> anyhow::Result<Duration> {
 
     let started = std::time::Instant::now();
     let mut stream = handle.clone().stream(0)?;
-    let mut buf = vec![0u8; OPENING];
+    let mut buf = vec![0u8; opening_len];
     if slow == SlowPeer::Leaves {
         let leaving = seeders.remove(0);
         tokio::spawn(async move {
@@ -240,23 +246,25 @@ async fn opening_with_a_slow_peer(slow: SlowPeer) -> anyhow::Result<Duration> {
     }
     stream.read_exact(&mut buf).await?;
     let opening = started.elapsed();
-    assert!(buf == orig[..OPENING], "opening differs");
+    assert!(buf == orig[..opening_len], "opening differs");
     // The rest must still arrive whole.
     let mut rest = Vec::new();
     stream.read_to_end(&mut rest).await?;
-    assert!(rest == orig[OPENING..], "the rest differs");
+    assert!(rest == orig[opening_len..], "the rest differs");
+    let fetched = handle.stats().live.unwrap().snapshot.fetched_bytes as f64 / file as f64;
     println!(
-        "opening after {opening:?}, whole file after {:?}, fetched {:.1} MiB",
+        "opening after {opening:?}, whole file after {:?}, fetched {fetched:.2} times",
         started.elapsed(),
-        handle.stats().live.unwrap().snapshot.fetched_bytes as f64 / 1048576.
     );
     drop(seeders);
-    Ok(opening)
+    Ok((opening, fetched))
 }
 
 // The slow seeder needs 21 s for one piece; three fast ones need about 2 s for the opening.
 async fn assert_opening_is_quick(slow: SlowPeer) -> anyhow::Result<()> {
-    let opening = timeout(Duration::from_secs(60), opening_with_a_slow_peer(slow)).await??;
+    let speeds = [100_000, 3_000_000, 3_000_000, 3_000_000];
+    let run = opening_from(&speeds, slow, 2 * MIB, 16 * MIB, 96 * MIB);
+    let (opening, _) = timeout(Duration::from_secs(60), run).await??;
     assert!(opening < Duration::from_secs(6), "took {opening:?}");
     Ok(())
 }
@@ -274,4 +282,15 @@ async fn test_a_slow_peer_that_sends_garbage_spoils_nothing() -> anyhow::Result<
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_a_slow_peer_that_leaves_holds_nothing_up() -> anyhow::Result<()> {
     assert_opening_is_quick(SlowPeer::Leaves).await
+}
+
+// Every seeder needs 4 s for one piece alone, and a reader can use nothing of a piece before
+// all of it is here. Together three of them need a good second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_the_first_piece_is_shared_from_the_start() -> anyhow::Result<()> {
+    let run = opening_from(&[1_000_000; 4], SlowPeer::Honest, 4 * MIB, MIB, 32 * MIB);
+    let (opening, fetched) = timeout(Duration::from_secs(60), run).await??;
+    assert!(opening < Duration::from_millis(2600), "took {opening:?}");
+    assert!(fetched < 1.15, "fetched {fetched:.2} times over");
+    Ok(())
 }
