@@ -1359,6 +1359,18 @@ impl Session {
         )
     }
 
+    /// Peers of a torrent as trackers and the DHT name them, whether or not it is in this session.
+    /// Nothing is announced. With an earlier `list_only` answer this lets a caller add the torrent
+    /// later with both its metadata and a full list of `initial_peers`.
+    pub fn find_peers(self: &Arc<Self>, magnet: &Magnet) -> Option<PeerStream> {
+        let trackers = magnet
+            .trackers
+            .iter()
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        self.make_peer_rx(magnet.as_id20()?, trackers, false, None, Vec::new(), false)
+    }
+
     // Get a peer stream from both DHT and trackers.
     fn make_peer_rx(
         self: &Arc<Self>,
