@@ -233,6 +233,7 @@ async fn opening_from(
         .into_handle()
         .unwrap();
     handle.wait_until_initialized().await?;
+    assert_eq!(handle.available_from(0, 0)?, 0, "nothing has been fetched");
 
     let started = std::time::Instant::now();
     let mut stream = handle.clone().stream(0)?;
@@ -246,10 +247,22 @@ async fn opening_from(
     }
     stream.read_exact(&mut buf).await?;
     let opening = started.elapsed();
+    let here = handle.available_from(0, 0)?;
+    assert!(
+        here >= opening_len as u64,
+        "{here} after reading {opening_len}"
+    );
+    // From the middle of a piece the answer ends at the same place.
+    assert_eq!(handle.available_from(0, 1000)?, here - 1000);
     assert!(buf == orig[..opening_len], "opening differs");
     // The rest must still arrive whole.
     let mut rest = Vec::new();
     stream.read_to_end(&mut rest).await?;
+    let end = file as u64;
+    assert_eq!(handle.available_from(0, 0)?, end);
+    assert_eq!(handle.available_from(0, end - 10)?, 10);
+    assert_eq!(handle.available_from(0, end)?, 0);
+    assert!(handle.available_from(1, 0).is_err());
     assert!(rest == orig[opening_len..], "the rest differs");
     let fetched = handle.stats().live.unwrap().snapshot.fetched_bytes as f64 / file as f64;
     println!(
