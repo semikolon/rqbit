@@ -136,6 +136,32 @@ const OPENING_PIECES: u64 = 2;
 /// fewer than this many requests outstanding: it has nothing better left to do.
 const REPEAT_BELOW: usize = 8;
 
+/// ... or whose own requests have brought nothing for this long. A peer that chokes us drops
+/// what we had asked of it, so its outstanding requests may never go down.
+const REPEAT_AFTER_SILENCE: Duration = Duration::from_millis(500);
+
+/// Whether a peer has a reason to ask for chunks that others were asked for.
+struct Idle {
+    outstanding: usize,
+    since: Instant,
+}
+
+impl Idle {
+    fn new(outstanding: usize) -> Self {
+        Self {
+            outstanding,
+            since: Instant::now(),
+        }
+    }
+
+    fn may_repeat(&mut self, outstanding: usize) -> bool {
+        if outstanding != self.outstanding {
+            *self = Self::new(outstanding);
+        }
+        outstanding < REPEAT_BELOW || self.since.elapsed() >= REPEAT_AFTER_SILENCE
+    }
+}
+
 #[derive(Debug)]
 struct InflightPiece {
     peer: PeerHandle,
@@ -1511,14 +1537,18 @@ impl PeerHandler {
 
     /// `chunk_need`, once this peer has something to do about it: a chunk that another peer
     /// was asked for is left to that peer for as long as this one has requests of its own out.
-    async fn wait_for_chunk_need(&self, chunk: &ChunkInfo) -> anyhow::Result<ChunkNeed> {
+    async fn wait_for_chunk_need(
+        &self,
+        chunk: &ChunkInfo,
+        idle: &mut Idle,
+    ) -> anyhow::Result<ChunkNeed> {
         loop {
             let outstanding = self
                 .state
                 .peers
                 .with_live(self.addr, |live| live.inflight_requests.len());
             // None: the peer is gone, which the caller finds out next.
-            let repeat = outstanding.is_none_or(|n| n < REPEAT_BELOW);
+            let repeat = outstanding.is_none_or(|n| idle.may_repeat(n));
             match self.chunk_need(chunk, repeat)? {
                 ChunkNeed::AskedOfAnother => tokio::time::sleep(Duration::from_millis(20)).await,
                 need => return Ok(need),
@@ -1730,8 +1760,9 @@ impl PeerHandler {
                 .iter_chunk_infos(piece)
                 .skip(start)
                 .chain(self.state.lengths.iter_chunk_infos(piece).take(start));
+            let mut idle = Idle::new(0);
             for chunk in chunks {
-                match self.wait_for_chunk_need(&chunk).await? {
+                match self.wait_for_chunk_need(&chunk, &mut idle).await? {
                     ChunkNeed::Request => {}
                     ChunkNeed::Received | ChunkNeed::AskedOfAnother => continue,
                     // Finished by others, or stolen.
@@ -2174,6 +2205,16 @@ mod inflight_tests {
         assert_eq!(p.try_help(peer(3), AVG, (0, 512)), Some(2));
         assert_eq!(p.try_help(peer(4), AVG, (0, 512)), None);
         assert!(p.shared);
+    }
+
+    #[test]
+    fn a_peer_whose_requests_were_dropped_does_not_wait_for_ever() {
+        let mut idle = Idle::new(0);
+        assert!(idle.may_repeat(REPEAT_BELOW - 1));
+        assert!(!idle.may_repeat(100));
+        idle.since = Instant::now() - REPEAT_AFTER_SILENCE;
+        assert!(idle.may_repeat(100), "nothing came for a while");
+        assert!(!idle.may_repeat(99), "something came");
     }
 
     #[test]
