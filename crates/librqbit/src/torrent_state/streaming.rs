@@ -324,6 +324,36 @@ impl ManagedTorrent {
             .unwrap_or(false)
     }
 
+    /// How many bytes of a file are here in a row from `offset`, checked against their hashes.
+    /// What a [`FileStream`] could read from there without waiting, answered from the piece map
+    /// without touching the disk or waiting for anything.
+    pub fn available_from(&self, file_id: usize, offset: u64) -> anyhow::Result<u64> {
+        let metadata = self.metadata.load();
+        let metadata = metadata
+            .as_ref()
+            .context("torrent metadata is not resolved")?;
+        let file = metadata
+            .file_infos
+            .get(file_id)
+            .context("no such file in the torrent")?;
+        if offset >= file.len {
+            return Ok(0);
+        }
+        let piece_length = metadata.lengths.default_piece_length() as u64;
+        let from = file.offset_in_torrent + offset;
+        let end = file.offset_in_torrent + file.len;
+        self.with_chunk_tracker(|ct| {
+            let have = ct.get_have_pieces().as_slice();
+            let mut piece = from / piece_length;
+            while piece * piece_length < end
+                && have.get(piece as usize).map(|b| *b).unwrap_or(false)
+            {
+                piece += 1;
+            }
+            (piece * piece_length).min(end).saturating_sub(from)
+        })
+    }
+
     pub fn stream(self: Arc<Self>, file_id: usize) -> anyhow::Result<FileStream> {
         let metadata = self
             .metadata

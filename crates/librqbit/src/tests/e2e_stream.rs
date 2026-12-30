@@ -240,10 +240,19 @@ async fn opening_with_a_slow_peer(slow: SlowPeer) -> anyhow::Result<Duration> {
     }
     stream.read_exact(&mut buf).await?;
     let opening = started.elapsed();
+    let here = handle.available_from(0, 0)?;
+    assert!(here >= OPENING as u64, "{here} after reading {OPENING}");
+    // From the middle of a piece the answer ends at the same place.
+    assert!(handle.available_from(0, 1000)? >= here - 1000);
     assert!(buf == orig[..OPENING], "opening differs");
     // The rest must still arrive whole.
     let mut rest = Vec::new();
     stream.read_to_end(&mut rest).await?;
+    let end = orig.len() as u64;
+    assert_eq!(handle.available_from(0, 0)?, end);
+    assert_eq!(handle.available_from(0, end - 10)?, 10);
+    assert_eq!(handle.available_from(0, end)?, 0);
+    assert!(handle.available_from(1, 0).is_err());
     assert!(rest == orig[OPENING..], "the rest differs");
     println!(
         "opening after {opening:?}, whole file after {:?}, fetched {:.1} MiB",
