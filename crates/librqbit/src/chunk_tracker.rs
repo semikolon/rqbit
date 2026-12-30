@@ -271,9 +271,13 @@ impl ChunkTracker {
 
     /// Has this chunk been received, whether or not its piece is complete?
     pub fn is_chunk_received(&self, chunk: &ChunkInfo) -> bool {
+        self.is_chunk_index_received(chunk.piece_index, chunk.chunk_index)
+    }
+
+    pub fn is_chunk_index_received(&self, piece: ValidPieceIndex, chunk_index: u32) -> bool {
         self.chunk_status
-            .get(self.lengths.chunk_range(chunk.piece_index))
-            .and_then(|r| r.get(chunk.chunk_index as usize).map(|b| *b))
+            .get(self.lengths.chunk_range(piece))
+            .and_then(|r| r.get(chunk_index as usize).map(|b| *b))
             .unwrap_or(false)
     }
 

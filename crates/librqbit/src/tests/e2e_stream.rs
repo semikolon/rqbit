@@ -130,11 +130,50 @@ enum SlowPeer {
 
 const MIB: usize = 1024 * 1024;
 
+/// A peer at a distance: forwards connections to `to` and delivers every byte `delay` later in
+/// each direction. Between sessions on one machine a waiting peer costs nothing, so what a peer
+/// loses by letting its requests run out shows only here.
+async fn far_away(to: SocketAddr, delay: Duration) -> anyhow::Result<SocketAddr> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let Ok(far) = tokio::net::TcpStream::connect(to).await else {
+                continue;
+            };
+            let ((nr, nw), (fr, fw)) = (near.into_split(), far.into_split());
+            for (mut from, mut into) in [(nr, fw), (fr, nw)] {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n @ 1..) = from.read(&mut buf).await {
+                        let due = tokio::time::Instant::now() + delay;
+                        if tx.send((due, buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some((due, bytes)) = rx.recv().await {
+                        tokio::time::sleep_until(due).await;
+                        if into.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    Ok(addr)
+}
+
 /// Seeders of the given speeds, the first of which may misbehave: how long until a reader has
 /// the first `opening` bytes, and how many times over was the file fetched?
 async fn opening_from(
     speeds: &[u32],
     slow: SlowPeer,
+    distance: Duration,
     piece: usize,
     opening_len: usize,
     file: usize,
@@ -201,10 +240,15 @@ async fn opening_from(
                 .open(dir.join("0.data"))?
                 .write_all(&vec![0xAB; orig.len()])?;
         }
-        peers.push(SocketAddr::new(
+        let near = SocketAddr::new(
             "127.0.0.1".parse().unwrap(),
             session.tcp_listen_port().unwrap(),
-        ));
+        );
+        peers.push(if distance.is_zero() {
+            near
+        } else {
+            far_away(near, distance / 2).await?
+        });
         seeders.push(session);
     }
 
@@ -276,7 +320,7 @@ async fn opening_from(
 // The slow seeder needs 21 s for one piece; three fast ones need about 2 s for the opening.
 async fn assert_opening_is_quick(slow: SlowPeer) -> anyhow::Result<()> {
     let speeds = [100_000, 3_000_000, 3_000_000, 3_000_000];
-    let run = opening_from(&speeds, slow, 2 * MIB, 16 * MIB, 96 * MIB);
+    let run = opening_from(&speeds, slow, Duration::ZERO, 2 * MIB, 16 * MIB, 96 * MIB);
     let (opening, _) = timeout(Duration::from_secs(60), run).await??;
     assert!(opening < Duration::from_secs(6), "took {opening:?}");
     Ok(())
@@ -297,13 +341,42 @@ async fn test_a_slow_peer_that_leaves_holds_nothing_up() -> anyhow::Result<()> {
     assert_opening_is_quick(SlowPeer::Leaves).await
 }
 
+const ROUND_TRIP: Duration = Duration::from_millis(200);
+
 // Every seeder needs 4 s for one piece alone, and a reader can use nothing of a piece before
-// all of it is here. Together three of them need a good second.
+// all of it is here. Together they need a good second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_the_first_piece_is_shared_from_the_start() -> anyhow::Result<()> {
-    let run = opening_from(&[1_000_000; 4], SlowPeer::Honest, 4 * MIB, MIB, 32 * MIB);
+    let speeds = [1_000_000; 4];
+    let run = opening_from(
+        &speeds,
+        SlowPeer::Honest,
+        ROUND_TRIP,
+        4 * MIB,
+        MIB,
+        32 * MIB,
+    );
     let (opening, fetched) = timeout(Duration::from_secs(60), run).await??;
     assert!(opening < Duration::from_millis(2600), "took {opening:?}");
-    assert!(fetched < 1.15, "fetched {fetched:.2} times over");
+    assert!(fetched < 1.3, "fetched {fetched:.2} times over");
+    Ok(())
+}
+
+// One seeder in four is fast, as in most real swarms. The slow ones may help it with a piece and
+// never hold it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_slow_peers_do_not_hold_back_a_fast_one() -> anyhow::Result<()> {
+    let speeds = [150_000, 150_000, 4_000_000, 150_000];
+    let run = opening_from(
+        &speeds,
+        SlowPeer::Honest,
+        ROUND_TRIP,
+        4 * MIB,
+        12 * MIB,
+        48 * MIB,
+    );
+    let (opening, fetched) = timeout(Duration::from_secs(60), run).await??;
+    assert!(opening < Duration::from_millis(5000), "took {opening:?}");
+    assert!(fetched < 1.6, "fetched {fetched:.2} times over");
     Ok(())
 }
